@@ -1,6 +1,6 @@
 {
     "name": "htcw_json",
-    "version": "0.2.7",
+    "version": "0.2.8",
     "description": "Provides a minimalist streaming JSON pull parser",
     "keywords": ["JSON","stream","bulk","data"],
     "authors": {
@@ -11,8 +11,7 @@
     "frameworks": "*",
     "platforms": "*",
     "build": {
-        "unflags": "-std=gnu++11",
-        "flags": "-std=gnu++14"
+        "unflags": ["-std=gnu++11", "-std=c++11"]
     },
     "repository":
     {
@@ -20,7 +19,7 @@
         "url": "https://github.com/codewitch-honey-crisis/htcw_json.git"
     },
     "dependencies": {
-        "codewitch-honey-crisis/htcw_io": "~1.4.3"
+        "codewitch-honey-crisis/htcw_io": "~1.4.5"
     },
     "examples": [
         {
