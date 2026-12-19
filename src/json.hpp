@@ -92,6 +92,10 @@ public:
     /// @brief Reads the next element
     /// @return True if successful, otherwise error or no more data
     virtual bool read()=0;
+    /// @brief The location where the current node begins. For value parts this is where the part begins.
+    /// For errors and the end of the document, it's where the reader stopped.
+    /// @return The location
+    virtual io::text_location location() const=0;
 };
 template<size_t CaptureSize=1024>
 class json_reader_ex : public json_reader_base {
@@ -111,8 +115,16 @@ private:
     long long m_int;
     json_value_type m_value_type;
     bool m_raw_strings;
+    // a pending high surrogate from a \uXXXX escape, or 0
+    int32_t m_high_surrogate;
+    // nesting of arrays and objects together, to detect unterminated documents
+    unsigned int m_nest;
+    // where the current node (or value part) begins
+    io::text_location m_location;
+    inline void mark() {
+        m_location = m_source.location();
+    }
     void do_move(json_reader_ex& rhs) {
-        m_source = member_move(rhs.m_source);
         m_state = rhs.m_state;
         rhs.m_state = (int)json_node_type::initial;
         m_depth = rhs.m_depth;
@@ -120,11 +132,36 @@ private:
         m_error = rhs.m_error;
         rhs.m_error = 0;
         m_lex_state = rhs.m_lex_state;
-        m_lex_neg = rhs.m_lex_state;
+        m_lex_neg = rhs.m_lex_neg;
         m_lex_sub = rhs.m_lex_sub;
         m_lex_accum = rhs.m_lex_accum;
+        m_real = rhs.m_real;
+        m_int = rhs.m_int;
         m_value_type = rhs.m_value_type;
         m_raw_strings = rhs.m_raw_strings;
+        m_high_surrogate = rhs.m_high_surrogate;
+        m_nest = rhs.m_nest;
+        rhs.m_nest = 0;
+        m_location = rhs.m_location;
+    }
+    void reset_lex() {
+        m_lex_state = 0;
+        m_lex_neg = false;
+        m_lex_sub = 0;
+        m_lex_accum = 0;
+        m_real = 0.0;
+        m_int = 0;
+        m_value_type = json_value_type::none;
+        m_high_surrogate = 0;
+        m_nest = 0;
+        m_location = io::text_location();
+    }
+    // captures any high surrogate that wasn't followed by a low surrogate
+    void flush_high_surrogate() {
+        if(m_high_surrogate!=0) {
+            m_source.capture(io::text_encoder::replacement_char);
+            m_high_surrogate = 0;
+        }
     }
     json_reader_ex(const json_reader_ex& rhs)=delete;
     json_reader_ex& operator=(const json_reader_ex& rhs)=delete;
@@ -218,6 +255,7 @@ private:
                     m_source.advance();
                     m_lex_state = 5;
                     m_lex_sub = 2;
+                    m_lex_accum = 0;
                     return true;
                 }
                 if(m_lex_neg) {
@@ -292,11 +330,15 @@ private:
                     return true;
                 }
                 if(m_source.current()=='-') {
+                    m_source.capture(m_source.current());
+                    m_source.advance();
                     m_lex_state = 6;
-                    m_lex_sub = 3;
+                    m_lex_sub = 3; // negative exponent
                     return true;
                 }
                 if(m_source.current()=='+') {
+                    m_source.capture(m_source.current());
+                    m_source.advance();
                     m_lex_state = 6;
                     return true;
                 }
@@ -322,8 +364,13 @@ private:
                     m_lex_state = 7;
                     return true;
                 }
-                m_real*=pow(10,m_lex_accum);
-                m_int*=pow(10,m_lex_accum);
+                if(m_lex_sub==3) {
+                    m_real*=pow(10,-m_lex_accum);
+                    m_int=(long long)m_real;
+                } else {
+                    m_real*=pow(10,m_lex_accum);
+                    m_int=(long long)m_real;
+                }
                 if(m_lex_neg) {
                     m_real*=-1;
                     m_int*=-1;
@@ -351,13 +398,15 @@ private:
                     m_source.capture(m_source.current());
                     m_source.advance();
                     m_lex_state = 5;
+                    m_lex_sub = 2;
+                    m_lex_accum = 0;
                     return true;
                 }
                 if(m_lex_neg) {
                     m_real*=-1;
                     m_int*=-1;
                 }
-                m_value_type = json_value_type::real;
+                m_value_type = json_value_type::integer;
                 return false;
             default:
                 m_error = (int)json_error::illegal_literal;
@@ -506,7 +555,14 @@ private:
                 m_error = (int)json_error::illegal_literal;
                 return false;
             case 1:
-                if(!m_source.eof() && (m_source.current()!='\"' && m_source.current()!='\n' && m_source.current()!='\\')) {
+                if(!m_source.more()) {
+                    m_error = (int)json_error::unterminated_string;
+                    return false;
+                }
+                if(m_source.current()!='\\') {
+                    flush_high_surrogate();
+                }
+                if(m_source.current()!='\"' && m_source.current()!='\n' && m_source.current()!='\\') {
                     m_source.capture(m_source.current());
                     m_source.advance();
                     // m_lex_state = 1+21;
@@ -534,7 +590,13 @@ private:
                 m_value_type = json_value_type::none;
                 return false;
             case 3:
-            
+                if(!m_source.more()) {
+                    m_error = (int)json_error::unterminated_string;
+                    return false;
+                }
+                if(m_source.current()!='u') {
+                    flush_high_surrogate();
+                }
                 switch(m_source.current()) {
                     case '\"':
                     case '/':
@@ -601,6 +663,10 @@ private:
             case 4:
             case 5:
             case 6:
+                if(!m_source.more()) {
+                    m_error = (int)json_error::unterminated_string;
+                    return false;
+                }
                 if(is_hex_char(m_source.current())) {
                     if(m_raw_strings) {
                         m_source.capture(m_source.current());
@@ -621,10 +687,24 @@ private:
                     m_lex_accum*=0x10;
                     m_lex_accum |= from_hex_char(m_source.current());
                     if(!m_raw_strings) {
-                        m_source.capture(m_lex_accum);
+                        if(m_lex_accum>=0xD800 && m_lex_accum<=0xDBFF) {
+                            // high surrogate: wait for the low half
+                            flush_high_surrogate();
+                            m_high_surrogate = m_lex_accum;
+                        } else if(m_lex_accum>=0xDC00 && m_lex_accum<=0xDFFF) {
+                            if(m_high_surrogate!=0) {
+                                m_source.capture(0x10000+((m_high_surrogate-0xD800)<<10)+(m_lex_accum-0xDC00));
+                                m_high_surrogate = 0;
+                            } else {
+                                m_source.capture(io::text_encoder::replacement_char);
+                            }
+                        } else {
+                            flush_high_surrogate();
+                            m_source.capture(m_lex_accum);
+                        }
                     }
                     m_source.advance();
-                    m_lex_state=1;
+                    m_lex_state=1+21;
                     return true;
                 }
                 m_error = (int)json_error::illegal_literal;
@@ -648,6 +728,7 @@ private:
 
     bool read_any_open() {
         skip_whitespace();
+        mark();
         switch(m_source.current()) {
             case '[':
                 if(!m_source.advance()) {
@@ -660,6 +741,7 @@ private:
                     return false;
                 }
                 m_state = (int)json_node_type::array;
+                ++m_nest;
                 return true;
             case '{':
                 if(!m_source.advance()) {
@@ -673,6 +755,7 @@ private:
                 }
                 m_state = (int)json_node_type::object;
                 ++m_depth;
+                ++m_nest;
                 return true;
             case '-':
             case '0':
@@ -741,37 +824,38 @@ private:
                 m_lex_state = 21;
                 bool more = false;
                 while(m_source.capture_size()<m_source.capture_capacity()-3 && (more=lex_string()));
-                skip_whitespace();
-                bool field = m_source.current()==':';
                 if(more) {
-                    if(field) {
-                        m_error = (int)json_error::field_too_long;
-                        return false;
-                    }
+                    // still inside the string. don't skip anything
                     m_state = (int)json_node_type::value_part;
                     return true;
                 }
-                else {
-                    if(m_error==0) {
-                        if(field) {
-                            m_source.advance();
-                            m_state = (int)json_node_type::field;
-                        } else {
-                            m_state = (int)json_node_type::value;
-                        }
-                        return true;
-                    }
+                if(m_error!=0) {
+                    return false;
                 }
-                return false;
+                skip_whitespace();
+                if(m_source.current()==':') {
+                    m_source.advance();
+                    m_state = (int)json_node_type::field;
+                } else {
+                    m_state = (int)json_node_type::value;
+                }
+                return true;
             }
+        }
+        if(!m_source.more()) {
+            m_error = (int)json_error::unterminated_element;
+        } else {
+            m_error = (int)json_error::illegal_character;
         }
         return false;
     }
     bool read_field_or_end_object() {
         skip_whitespace();
+        mark();
         switch(m_source.current()) {
             case '}':
                 --m_depth;
+                --m_nest;
                 m_source.advance();
                 skip_whitespace();
                 m_state = (int)json_node_type::end_object;
@@ -801,25 +885,52 @@ private:
                 }
                 return false;
         }
+        if(!m_source.more()) {
+            m_error = (int)json_error::unterminated_object;
+        } else {
+            m_error = (int)json_error::illegal_character;
+        }
+        return false;
+    }
+    // called when the input runs out between elements
+    bool end_of_input() {
+        mark();
+        if(m_nest!=0) {
+            m_error = (int)(m_depth!=0?json_error::unterminated_object:json_error::unterminated_array);
+            return false;
+        }
+        m_state = (int)json_node_type::end_document;
         return false;
     }
     bool read_any() {
+        skip_whitespace();
         if(!m_source.more()) {
+            return end_of_input();
+        }
+        mark();
+        if(m_source.current()==':' && m_state==(int)json_node_type::end_value_part) {
+            // the string we just finished in parts was actually a field name
+            m_error = (int)json_error::field_too_long;
             return false;
         }
-        skip_whitespace();
         switch(m_source.current()) {
             case ']':
+                if(m_nest==0) {
+                    m_error = (int)json_error::illegal_character;
+                    return false;
+                }
+                --m_nest;
                 m_source.advance();
                 m_state = (int)json_node_type::end_array;
                 return true;
             case '}':
-                m_source.advance();
-                if(m_depth==0) {
+                if(m_depth==0 || m_nest==0) {
                     m_error = (int)json_error::illegal_character;
                     return false;
                 }
+                m_source.advance();
                 --m_depth;
+                --m_nest;
                 m_state = (int)json_node_type::end_object;
                 return true;
         }
@@ -830,8 +941,10 @@ private:
     }
     bool read_value_or_end_array() {
             skip_whitespace();
+            mark();
             switch(m_source.current()) {
                 case ']':
+                    --m_nest;
                     m_source.advance();
                     skip_whitespace();
                     m_state = (int)json_node_type::end_array;
@@ -843,18 +956,42 @@ private:
             }
         }
 public:    
-    json_reader_ex(stream& input) : m_source(&input),m_state((int)json_node_type::initial),m_depth(0), m_error(0),m_raw_strings(false) {
-
+    /// @brief Constructs a reader over UTF-8 input
+    /// @param input The input stream
+    json_reader_ex(stream& input) : json_reader_ex(input,io::text_encoding::utf8) {
     }
+    /// @brief Constructs a reader over input in the given encoding
+    /// @param input The input stream
+    /// @param encoding The encoding of the input. Values are always reported as UTF-8.
+    json_reader_ex(stream& input, const io::text_encoder& encoding) : m_source(&input,encoding),m_state((int)json_node_type::initial),m_depth(0), m_error(0),m_raw_strings(false) {
+        reset_lex();
+    }
+    /// @brief Constructs a reader with no input. Call set() before reading.
     json_reader_ex() : m_source(nullptr),m_state((int)json_node_type::error),m_depth(0),m_error(-1),m_raw_strings(false) {
-
+        reset_lex();
     }
-    json_reader_ex(json_reader_ex&& rhs) {
+    json_reader_ex(json_reader_ex&& rhs) : m_source(member_move(rhs.m_source)) {
         do_move(rhs);
     }
     json_reader_ex& operator=(json_reader_ex&& rhs) {
-        do_move(rhs);
+        if(this!=&rhs) {
+            m_source = member_move(rhs.m_source);
+            do_move(rhs);
+        }
         return *this;
+    }
+    /// @brief The encoding of the input
+    /// @return The text encoder
+    const io::text_encoder& encoding() const {
+        return m_source.encoding();
+    }
+    /// @brief The number of columns between tab stops, used for location(). Defaults to 4.
+    uint16_t tab_width() const {
+        return m_source.tab_width();
+    }
+    /// @brief Sets the number of columns between tab stops, used for location(). Kept across set().
+    void tab_width(uint16_t value) {
+        m_source.tab_width(value);
     }
     /// @brief The node type under the cursor
     /// @return A json_node_type indicating the node
@@ -939,16 +1076,29 @@ public:
     virtual unsigned int depth() const override {
         return m_depth;
     }
-    /// @brief Sets the stream and resets the reader
+    /// @brief Sets a new UTF-8 stream and resets the reader
     /// @param stream The new stream
     virtual void set(io::stream& stream) {
+        set(stream,io::text_encoding::utf8);
+    }
+    /// @brief Sets a new stream and resets the reader
+    /// @param stream The new stream
+    /// @param encoding The encoding of the input. Values are always reported as UTF-8.
+    virtual void set(io::stream& stream, const io::text_encoder& encoding) {
         if(stream.caps().read==0) {
             return;
         }
-        m_source = &stream;
+        m_source = ls_type(&stream,encoding,m_source.tab_width());
         m_state = (int)json_node_type::initial;
         m_depth = 0;
         m_error = 0;
+        reset_lex();
+    }
+    /// @brief The location where the current node begins. For value parts this is where the part begins.
+    /// For errors and the end of the document, it's where the reader stopped.
+    /// @return The location
+    virtual io::text_location location() const override {
+        return m_location;
     }
     /// @brief Reads the next element
     /// @return True if successful, otherwise error or no more data
@@ -956,9 +1106,21 @@ public:
         if(m_error!=0) {
             return false;
         }
+        const bool result = read_impl();
+        if(m_error!=0) {
+            // errors report where the reader stopped
+            mark();
+        }
+        return result;
+    }
+private:
+    bool read_impl() {
         if(!m_source.ensure_started() || !m_source.more()) {
-            m_state = (int)json_node_type::end_document;
-            return false;
+            if(m_state==(int)json_node_type::value_part) {
+                m_error = (int)json_error::unterminated_element;
+                return false;
+            }
+            return end_of_input();
         }
         switch((json_node_type)m_state) {
             case json_node_type::error:
@@ -975,6 +1137,7 @@ public:
                 // 0, 9, 16, 21
                 if(m_lex_state>=21) {
                     m_source.clear_capture();
+                    mark();
                     bool more = false;
                     while(m_source.capture_size()<m_source.capture_capacity()-3 && (more=lex_string()));
                     if(more) {
@@ -991,6 +1154,7 @@ public:
                 }
                 else if(m_lex_state>=16) {
                     m_source.clear_capture();
+                    mark();
                     bool more = false;
                     while(m_source.capture_size()<m_source.capture_capacity()-3 && (more=lex_null()));
                     if(more) {
@@ -1007,6 +1171,7 @@ public:
                 }
                 else if(m_lex_state>=9) {
                     m_source.clear_capture();
+                    mark();
                     bool more = false;
                     while(m_source.capture_size()<m_source.capture_capacity()-3 && (more=lex_boolean()));
                     if(more) {
@@ -1022,6 +1187,7 @@ public:
                     return false;
                 } else {
                     m_source.clear_capture();
+                    mark();
                     bool more = false;
                     while(m_source.capture_size()<m_source.capture_capacity()-3 && (more=lex_number()));
                     if(more) {

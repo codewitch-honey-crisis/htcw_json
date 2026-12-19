@@ -1,7 +1,7 @@
-version: "0.2.11"
+version: "0.3.0"
 description: "Provides JSON peephole parsing"
 dependencies:
   idf:
     version: ">=5.0.0"
-  codewitch-honey-crisis/htcw_io: "^1.4.9,<1.5.0"
+  codewitch-honey-crisis/htcw_io: "^2.0.0,<3.0.0"
   
