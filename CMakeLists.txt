@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED IDF_TARGET)
-    project(htcw_json VERSION 0.3.1)
+    project(htcw_json VERSION 0.3.2)
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_CXX_STANDARD_REQUIRED True)
     set(CMAKE_STATIC_LIBRARY_PREFIX "")
@@ -9,9 +9,9 @@ if(NOT DEFINED IDF_TARGET)
     include(FetchContent)
     FetchContent_Declare(htcw_io
         GIT_REPOSITORY https://github.com/codewitch-honey-crisis/htcw_io.git
-        GIT_TAG 2.0.1
+        GIT_TAG 2.1.0
         GIT_SHALLOW ON
-        FIND_PACKAGE_ARGS 2.0.1
+        FIND_PACKAGE_ARGS 2.1.0
     )
 
     FetchContent_MakeAvailable(htcw_io)
